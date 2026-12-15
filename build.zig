@@ -20,6 +20,12 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
+    const regex = b.dependency("regex", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    exe.root_module.addImport("regex", regex.module("regex"));
+
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
