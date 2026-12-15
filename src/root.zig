@@ -1,6 +1,47 @@
-//! By convention, root.zig is the root source file when making a package.
-const std = @import("std");
+//! zrpc: end-to-end typed RPC for Zig, wire-compatible with tRPC v11.
+//!
+//!     const t = zrpc.init(Context);
+//!     const AppRouter = t.router(.{
+//!         .greet = t.procedure.input(z.object(.{ .name = z.string(.{}) })).query(greet),
+//!     });
 
-const Allocator = std.mem.Allocator;
-const Io = std.Io;
+const procedure_module = @import("procedure.zig");
+const router_module = @import("router.zig");
 
+pub const z = @import("schema.zig");
+pub const errors = @import("errors.zig");
+pub const Code = errors.Code;
+pub const Error = errors.Error;
+pub const Failure = errors.Failure;
+pub const Call = @import("Call.zig");
+pub const Request = @import("Request.zig");
+pub const Emitter = @import("subscription.zig").Emitter;
+pub const resolve = @import("resolve.zig");
+pub const http = @import("adapters/http.zig");
+pub const Client = @import("client.zig").Client;
+pub const Caller = @import("caller.zig").Caller;
+
+/// The entry point for defining procedures and routers that share `Context`,
+/// like tRPC's `initTRPC.context<Context>().create()`.
+pub fn init(comptime Context: type) type {
+    return struct {
+        /// The base procedure builder, with no middleware.
+        pub const procedure = procedure_module.Builder(Context, .{}, null, null);
+
+        pub fn router(comptime routes: anytype) type {
+            return router_module.Router(Context, routes);
+        }
+
+        /// Combines routers into one with every procedure at its original path.
+        pub fn mergeRouters(comptime routers: anytype) type {
+            return router_module.merge(routers);
+        }
+    };
+}
+
+test {
+    @import("std").testing.refAllDecls(@This());
+    _ = @import("json.zig");
+    _ = @import("subscription.zig");
+    _ = @import("tests.zig");
+}
