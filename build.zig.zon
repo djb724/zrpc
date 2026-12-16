@@ -3,15 +3,11 @@
     .version = "0.0.0",
     .fingerprint = 0x89376ace8427024f, // Changing this has security and trust implications.
     .minimum_zig_version = "0.16.0",
-    .dependencies = .{
-        .zig_regex = .{
-            .url = "https://github.com/zig-utils/zig-regex/archive/main.tar.gz",
-            .hash = "zig_regex-0.5.3-omky0X8MLADTjScJqfrZpVmcFuW4cBWgtNTQLR1oAE-A",
-        },
-    },
+    .dependencies = .{},
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "src",
+        "vendor",
     },
 }

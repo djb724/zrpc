@@ -7,6 +7,10 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/root.zig"),
         .target = target,
     });
+    mod.addImport("mvzr", b.createModule(.{
+        .root_source_file = b.path("vendor/mvzr/mvzr.zig"),
+        .target = target,
+    }));
 
     const exe = b.addExecutable(.{
         .name = "zrpc",
@@ -19,12 +23,6 @@ pub fn build(b: *std.Build) void {
             },
         }),
     });
-
-    const regex = b.dependency("regex", .{
-        .target = target,
-        .optimize = optimize,
-    });
-    exe.root_module.addImport("regex", regex.module("regex"));
 
     b.installArtifact(exe);
 
