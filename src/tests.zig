@@ -125,9 +125,7 @@ test "a batch with mixed outcomes answers 207 with per-call envelopes" {
     try testing.expectEqual(207, sent.status);
     try testing.expectEqualStrings(
         "[{\"result\":{\"data\":5}}," ++
-            "{\"error\":{\"message\":\"Input validation failed\",\"code\":-32600,\"data\":{\"code\":\"BAD_REQUEST\",\"httpStatus\":400,\"path\":\"math.add\",\"issues\":[" ++
-            "{\"code\":\"invalid_type\",\"path\":[\"a\"],\"message\":\"expected integer, received string\"}," ++
-            "{\"code\":\"invalid_type\",\"path\":[\"b\"],\"message\":\"expected integer, received undefined\"}]}}}]",
+            "{\"error\":{\"message\":\"InvalidType\",\"code\":-32600,\"data\":{\"code\":\"BAD_REQUEST\",\"httpStatus\":400,\"path\":\"math.add\"}}}]",
         sent.body,
     );
 }

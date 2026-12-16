@@ -154,25 +154,25 @@ fn Procedure(
         }
 
         fn parseInput(call: *Call) !Input {
-            switch (try schema.parse(InputSchema.?, call.allocator, call.raw_input)) {
-                .ok => |value| return value,
-                .invalid => |issues| {
-                    call.failure = .{ .code = .BAD_REQUEST, .message = "Input validation failed", .issues = issues };
+            return InputSchema.?.parse(call.allocator, call.raw_input) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    call.failure = .{ .code = .BAD_REQUEST, .message = @errorName(err) };
                     return error.BadRequest;
                 },
-            }
+            };
         }
 
         fn checkOutput(call: *Call, value: Output) anyerror!void {
             const Schema = OutputSchema orelse return;
             const encoded = try json.toValue(call.allocator, value);
-            switch (try schema.parse(Schema, call.allocator, encoded)) {
-                .ok => {},
-                .invalid => |issues| {
-                    call.failure = .{ .code = .INTERNAL_SERVER_ERROR, .message = "Output validation failed", .issues = issues };
+            _ = Schema.parse(call.allocator, encoded) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    call.failure = .{ .code = .INTERNAL_SERVER_ERROR, .message = @errorName(err) };
                     return error.InternalServerError;
                 },
-            }
+            };
         }
     };
 }
@@ -181,9 +181,9 @@ fn Procedure(
 /// output schema when there is one.
 pub fn decodeOutput(comptime P: type, allocator: std.mem.Allocator, data: ?std.json.Value) !P.Output {
     if (P.Output == void) return;
-    if (P.output_schema) |Schema| switch (try schema.parse(Schema, allocator, data)) {
-        .ok => |value| return value,
-        .invalid => return error.InvalidResponse,
+    if (P.output_schema) |Schema| return Schema.parse(allocator, data) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidResponse,
     };
     return std.json.parseFromValueLeaky(P.Output, allocator, data orelse .null, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,

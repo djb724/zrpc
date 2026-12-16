@@ -271,7 +271,7 @@ fn writeEnvelope(stringify: *Stringify, planned: Planned) Writer.Error!void {
     try stringify.endObject();
 }
 
-/// `{"message", "code", "data": {"code", "httpStatus", "path", "issues"?}}`
+/// `{"message", "code", "data": {"code", "httpStatus", "path"}}`
 pub fn writeErrorShape(stringify: *Stringify, failure: Failure, path: ?[]const u8) Writer.Error!void {
     try stringify.beginObject();
     try stringify.objectField("message");
@@ -287,10 +287,6 @@ pub fn writeErrorShape(stringify: *Stringify, failure: Failure, path: ?[]const u
     if (path) |known| {
         try stringify.objectField("path");
         try stringify.write(known);
-    }
-    if (failure.issues) |issues| {
-        try stringify.objectField("issues");
-        try json.write(stringify, issues);
     }
     try stringify.endObject();
     try stringify.endObject();

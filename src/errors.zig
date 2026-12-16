@@ -121,8 +121,6 @@ pub const Error = error{
 pub const Failure = struct {
     code: Code,
     message: []const u8,
-    /// Validation issues when input parsing failed.
-    issues: ?[]const @import("schema/Parser.zig").Issue = null,
 
     /// Turns any Zig error a procedure returned into a failure. Errors named
     /// like a code keep that code; anything else is an internal error.
