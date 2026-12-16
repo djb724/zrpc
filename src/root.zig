@@ -17,7 +17,7 @@ pub const Call = @import("Call.zig");
 pub const Request = @import("Request.zig");
 pub const Emitter = @import("subscription.zig").Emitter;
 pub const resolve = @import("resolve.zig");
-pub const http = @import("adapters/http.zig");
+pub const adapters = @import("adapters.zig");
 pub const Client = @import("client.zig").Client;
 pub const Caller = @import("caller.zig").Caller;
 
