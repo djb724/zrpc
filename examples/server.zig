@@ -80,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     std.log.info("listening on http://127.0.0.1:3000/trpc", .{});
-    try zrpc.http.Server(AppRouter).serve(init.gpa, io, &listener, .{
+    try zrpc.adapters.http.Server(AppRouter).serve(init.gpa, io, &listener, .{
         .resolve = .{ .createContext = createContext, .onError = logError },
         .cors_origin = "*",
     });
