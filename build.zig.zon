@@ -2,7 +2,7 @@
     .name = .zrpc,
     .version = "0.0.0",
     .fingerprint = 0x89376ace8427024f, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
         "build.zig",
