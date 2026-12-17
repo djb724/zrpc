@@ -151,10 +151,10 @@ fn zigErrorName(comptime code_name: []const u8) []const u8 {
 
 const codes_by_error_name = map: {
     @setEvalBranchQuota(10_000);
-    const fields = @typeInfo(Code).@"enum".fields;
-    var entries: [fields.len]struct { []const u8, Code } = undefined;
-    for (fields, &entries) |field, *entry| {
-        entry.* = .{ zigErrorName(field.name), @enumFromInt(field.value) };
+    const info = @typeInfo(Code).@"enum";
+    var entries: [info.field_names.len]struct { []const u8, Code } = undefined;
+    for (info.field_names, info.field_values, &entries) |name, value, *entry| {
+        entry.* = .{ zigErrorName(name), @enumFromInt(value) };
     }
     break :map std.StaticStringMap(Code).initComptime(entries);
 };

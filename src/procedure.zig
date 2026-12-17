@@ -76,7 +76,7 @@ fn Procedure(
     };
     const has_input = InputSchema != null;
     const expected_parameters: usize = 2 + @as(usize, @intFromBool(has_input)) + @intFromBool(procedure_kind == .subscription);
-    if (resolver_info.params.len != expected_parameters) @compileError(std.fmt.comptimePrint(
+    if (resolver_info.param_types.len != expected_parameters) @compileError(std.fmt.comptimePrint(
         "{s} resolver must take {d} parameters: (call: *Call, context{s}{s})",
         .{
             @tagName(procedure_kind),
@@ -85,7 +85,7 @@ fn Procedure(
             if (procedure_kind == .subscription) ", emitter" else "",
         },
     ));
-    const ResolverContext = resolver_info.params[1].type.?;
+    const ResolverContext = resolver_info.param_types[1].?;
     const ReturnType = resolver_info.return_type.?;
     const ResolverOutput = switch (@typeInfo(ReturnType)) {
         .error_union => |info| info.payload,
@@ -102,13 +102,13 @@ fn Procedure(
         pub const output_schema = OutputSchema;
 
         const EmitterType = if (procedure_kind == .subscription)
-            @typeInfo(resolver_info.params[expected_parameters - 1].type.?).pointer.child
+            @typeInfo(resolver_info.param_types[expected_parameters - 1].?).pointer.child
         else
             void;
 
         comptime {
-            if (has_input and resolver_info.params[2].type.? != Input) @compileError(
-                "resolver input must be " ++ @typeName(Input) ++ ", found " ++ @typeName(resolver_info.params[2].type.?),
+            if (has_input and resolver_info.param_types[2].? != Input) @compileError(
+                "resolver input must be " ++ @typeName(Input) ++ ", found " ++ @typeName(resolver_info.param_types[2].?),
             );
             if (OutputSchema) |Schema| if (Schema.Output != Output) @compileError(
                 "resolver output must be " ++ @typeName(Schema.Output) ++ " to match the output schema, found " ++ @typeName(Output),

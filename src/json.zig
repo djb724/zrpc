@@ -14,14 +14,14 @@ pub fn write(stringify: *Stringify, value: anytype) Stringify.Error!void {
             if (@hasDecl(T, "jsonStringify")) return stringify.write(value);
             if (info.is_tuple) {
                 try stringify.beginArray();
-                inline for (info.fields) |field| try write(stringify, @field(value, field.name));
+                inline for (info.field_names) |name| try write(stringify, @field(value, name));
                 return stringify.endArray();
             }
             try stringify.beginObject();
-            inline for (info.fields) |field| {
-                if (field.type == void) continue;
-                try stringify.objectField(field.name);
-                try write(stringify, @field(value, field.name));
+            inline for (info.field_names, info.field_types) |name, FieldType| {
+                if (FieldType == void) continue;
+                try stringify.objectField(name);
+                try write(stringify, @field(value, name));
             }
             try stringify.endObject();
         },

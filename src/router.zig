@@ -34,9 +34,9 @@ pub fn merge(comptime routers: anytype) type {
 
 fn flatten(comptime Context: type, comptime routes: anytype, comptime prefix: []const u8) []const Entry {
     var entries: []const Entry = &.{};
-    for (@typeInfo(@TypeOf(routes)).@"struct".fields) |field| {
-        const Child = @field(routes, field.name);
-        const path = prefix ++ field.name;
+    for (@typeInfo(@TypeOf(routes)).@"struct".field_names) |name| {
+        const Child = @field(routes, name);
+        const path = prefix ++ name;
         if (isRouter(Child)) {
             if (Child.Context != Context) @compileError("router at \"" ++ path ++ "\" has a different context type");
             for (Child.entries) |entry| {

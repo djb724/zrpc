@@ -370,10 +370,10 @@ pub fn array(comptime Item: type, comptime options: ArrayOptions) type {
 /// A fixed-length array whose items are `items`, in order: `tuple(.{ string(.{}), int(u8, .{}) })`.
 /// The output is a Zig tuple.
 pub fn tuple(comptime items: anytype) type {
-    const item_fields = @typeInfo(@TypeOf(items)).@"struct".fields;
-    var outputs: [item_fields.len]type = undefined;
-    for (item_fields, &outputs) |field, *output| {
-        const Schema = @field(items, field.name);
+    const item_names = @typeInfo(@TypeOf(items)).@"struct".field_names;
+    var outputs: [item_names.len]type = undefined;
+    for (item_names, &outputs) |name, *output| {
+        const Schema = @field(items, name);
         assertSchema(Schema);
         output.* = Schema.Output;
     }
@@ -387,10 +387,10 @@ pub fn tuple(comptime items: anytype) type {
             const present = value orelse return error.InvalidType;
             if (present != .array) return error.InvalidType;
             const elements = present.array.items;
-            try checkSize(elements.len, null, null, item_fields.len);
+            try checkSize(elements.len, null, null, item_names.len);
             var output: Output = undefined;
-            inline for (item_fields, 0..) |field, index| {
-                output[index] = try @field(items, field.name).parse(allocator, elements[index]);
+            inline for (item_names, 0..) |name, index| {
+                output[index] = try @field(items, name).parse(allocator, elements[index]);
             }
             return output;
         }
@@ -457,9 +457,9 @@ fn shapeNames(comptime shape: anytype) []const []const u8 {
 }
 
 fn shapeSchemas(comptime shape: anytype) []const type {
-    const fields = @typeInfo(@TypeOf(shape)).@"struct".fields;
-    var schemas: [fields.len]type = undefined;
-    for (fields, &schemas) |field, *schema| schema.* = @field(shape, field.name);
+    const names = @typeInfo(@TypeOf(shape)).@"struct".field_names;
+    var schemas: [names.len]type = undefined;
+    for (names, &schemas) |name, *schema| schema.* = @field(shape, name);
     const final = schemas;
     return &final;
 }
@@ -613,10 +613,10 @@ pub fn keyof(comptime Schema: type) type {
 /// The output is a tagged union named after the options.
 pub fn anyOf(comptime options: anytype) type {
     const Options = @TypeOf(options);
-    const option_fields = @typeInfo(Options).@"struct".fields;
-    var outputs: [option_fields.len]type = undefined;
-    for (option_fields, &outputs) |field, *output| {
-        const Schema = @field(options, field.name);
+    const option_names = @typeInfo(Options).@"struct".field_names;
+    var outputs: [option_names.len]type = undefined;
+    for (option_names, &outputs) |name, *output| {
+        const Schema = @field(options, name);
         assertSchema(Schema);
         output.* = Schema.Output;
     }
@@ -627,9 +627,9 @@ pub fn anyOf(comptime options: anytype) type {
         pub const Output = UnionOutput;
 
         pub fn parse(allocator: Allocator, value: ?json.Value) Error!Output {
-            inline for (option_fields) |field| {
-                if (@field(options, field.name).parse(allocator, value)) |output| {
-                    return @unionInit(Output, field.name, output);
+            inline for (option_names) |name| {
+                if (@field(options, name).parse(allocator, value)) |output| {
+                    return @unionInit(Output, name, output);
                 } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
             }
             return error.InvalidUnion;
@@ -648,11 +648,11 @@ pub fn anyOf(comptime options: anytype) type {
 /// literal in each variant so the value serializes back with its discriminator.
 pub fn discriminatedUnion(comptime key: []const u8, comptime variants: anytype) type {
     const Variants = @TypeOf(variants);
-    const variant_fields = @typeInfo(Variants).@"struct".fields;
+    const variant_names = @typeInfo(Variants).@"struct".field_names;
     const Tag = std.meta.FieldEnum(Variants);
-    var types: [variant_fields.len]type = undefined;
-    for (variant_fields, &types) |field, *variant_type| {
-        const Schema = @field(variants, field.name);
+    var types: [variant_names.len]type = undefined;
+    for (variant_names, &types) |name, *variant_type| {
+        const Schema = @field(variants, name);
         assertSchema(Schema);
         variant_type.* = Schema.Output;
     }
