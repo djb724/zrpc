@@ -10,3 +10,5 @@ src/root.zig is the module that a library consumer would import and should mostl
 
 For zig coding practices: read `docs/PRACTICES.md`
 For testing practices: read `docs/TESTING.md`
+
+TODO.md is not for you
