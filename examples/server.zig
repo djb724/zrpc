@@ -1,6 +1,6 @@
 //! An example zrpc server on http://127.0.0.1:3000/trpc.
 //!
-//!     zig run --dep zrpc -Mroot=examples/server.zig -Mzrpc=src/root.zig
+//!     zig build example-server
 
 const std = @import("std");
 const zrpc = @import("zrpc");
