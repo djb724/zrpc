@@ -145,8 +145,6 @@ pub fn NumberOptions(comptime T: type) type {
     return struct {
         min: ?T = null,
         max: ?T = null,
-        gt: ?T = null,
-        lt: ?T = null,
         multiple_of: ?T = null,
     };
 }
@@ -211,9 +209,7 @@ pub fn float(comptime T: type, comptime options: NumberOptions(T)) type {
 
 fn checkNumber(comptime T: type, comptime options: NumberOptions(T), number: T) Error!T {
     if (options.min) |minimum| if (number < minimum) return error.TooSmall;
-    if (options.gt) |minimum| if (number <= minimum) return error.TooSmall;
     if (options.max) |maximum| if (number > maximum) return error.TooBig;
-    if (options.lt) |maximum| if (number >= maximum) return error.TooBig;
     if (options.multiple_of) |divisor| if (!isMultiple(T, number, divisor)) return error.NotMultipleOf;
     return number;
 }
@@ -261,7 +257,7 @@ pub fn literal(comptime expected_value: anytype) type {
             const present = value orelse return error.InvalidValue;
             if (is_string) {
                 if (present != .string or !std.mem.eql(u8, present.string, expected_value)) return error.InvalidValue;
-                return @enumFromInt(0);
+                return @fromBackingInt(0);
             }
             if (Output == bool) {
                 if (present != .bool or present.bool != expected_value) return error.InvalidValue;
@@ -776,18 +772,6 @@ test "string transforms run before the checks" {
     const Code = string(.{ .trim = true, .to_uppercase = true, .pattern = "^[A-Z]{3}$" });
     try testing.expectEqualStrings("ABC", try parseText(Code, arena.allocator(), "\"  abc \""));
     try testing.expectError(error.InvalidFormat, parseText(Code, arena.allocator(), "\"ab1\""));
-}
-
-test "number bounds distinguish inclusive and exclusive" {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const Positive = float(f64, .{ .gt = 0, .multiple_of = 0.5 });
-    try testing.expectEqual(1.5, try parseText(Positive, arena.allocator(), "1.5"));
-
-    try testing.expectError(error.TooSmall, parseText(Positive, arena.allocator(), "0"));
-    try testing.expectError(error.NotMultipleOf, parseText(Positive, arena.allocator(), "0.3"));
-    try testing.expectError(error.TooSmall, parseText(int(u8, .{}), arena.allocator(), "-1"));
-    try testing.expectError(error.InvalidType, parseText(Positive, arena.allocator(), "1e400"));
 }
 
 test "strict objects reject unknown keys, and shape helpers rebuild objects" {

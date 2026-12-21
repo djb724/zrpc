@@ -7,15 +7,14 @@ const zrpc = @import("zrpc");
 const z = zrpc.z;
 
 const State = struct {};
-const Context = zrpc.BaseContext;
+const Context = zrpc.adapters.http.Context;
 const SignedInContext = zrpc.Mount(Context, "user", []const u8);
 
-const t = zrpc.init(State);
+const t = zrpc.init(State, Context);
 
-fn requireUser(state: State, context: Context, comptime next: t.Next(SignedInContext)) zrpc.Error!void {
-    const user = context.call.request.header("authorization") orelse
-        return context.call.fail(.UNAUTHORIZED, "sign in first", .{});
-    next(state, zrpc.extend(Context, context, "user", user));
+fn requireUser(state: State, context: Context, next: anytype) !@TypeOf(next).Output {
+    const user = context.header("authorization") orelse return error.Unauthorized;
+    return next.run(state, zrpc.extend(Context, context, "user", user));
 }
 
 const Shape = z.discriminatedUnion("kind", .{
@@ -30,7 +29,7 @@ const TickInput = z.object(.{
 
 fn greet(state: State, context: Context, input: GreetInput.Output) ![]const u8 {
     _ = state;
-    return std.fmt.allocPrint(context.call.allocator, "hello {s}", .{input.name});
+    return std.fmt.allocPrint(context.allocator, "hello {s}", .{input.name});
 }
 
 fn area(state: State, context: Context, shape: Shape.Output) !f64 {
@@ -49,11 +48,10 @@ fn whoAmI(state: State, context: SignedInContext) ![]const u8 {
 
 fn ticks(state: State, context: Context, input: TickInput.Output, emitter: *zrpc.Emitter(u32)) !void {
     _ = state;
-    const call = context.call;
     const start = if (input.lastEventId) |id| (std.fmt.parseInt(u32, id, 10) catch 0) + 1 else 1;
     for (start..input.count + 1) |tick| {
-        try std.Io.sleep(call.io, .fromMilliseconds(100), .awake);
-        const id = try std.fmt.allocPrint(call.allocator, "{d}", .{tick});
+        try std.Io.sleep(context.io, .fromMilliseconds(100), .awake);
+        const id = try std.fmt.allocPrint(context.allocator, "{d}", .{tick});
         try emitter.emitTracked(id, @intCast(tick));
     }
 }
@@ -67,10 +65,9 @@ const AppRouter = t.router(.{
     .ticks = t.procedure.input(TickInput).subscription(ticks),
 });
 
-
-fn logError(request: *const zrpc.Request, path: ?[]const u8, failure: zrpc.Failure) void {
-    _ = request;
-    std.log.warn("{s}: {s} {s}", .{ path orelse "-", @tagName(failure.code), failure.message });
+fn logError(context: *const Context, path: []const u8, failure: zrpc.Failure) void {
+    _ = context;
+    std.log.warn("{s}: {s} {s}", .{ path, @tagName(failure.code), failure.message });
 }
 
 pub fn main(init: std.process.Init) !void {

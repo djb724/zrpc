@@ -1,44 +1,42 @@
 //! Procedures and the builder that defines them.
 //!
-//!     const t = zrpc.init(State);
-//!     const SignedIn = zrpc.Mount(zrpc.BaseContext, "user", User);
+//!     const t = zrpc.init(State, zrpc.adapters.http.Context);
+//!     const SignedIn = zrpc.Mount(zrpc.adapters.http.Context, "user", User);
 //!     const signed_in = t.procedure.use(SignedIn, requireUser);
 //!     const getUser = signed_in.input(z.object(.{ .id = z.int(u32, .{}) })).query(resolveGetUser);
 //!
 //! `State` is shared by every call, like a connection pool. Each call's context
-//! starts as `BaseContext`, which holds the `*Call`, and each middleware turns
-//! it into the next context type.
+//! starts as the base context the adapter builds from the request, and each
+//! middleware turns it into the next context type.
 //!
 //! Resolvers take `(state: State, context: C, input: I)`, omitting `input` when
-//! the procedure has no input schema. Subscription resolvers take a final
-//! `emitter: *Emitter(T)`. `C` is the context type left by the middleware chain.
+//! the procedure has no input schema, and return the result to send. `C` is the
+//! context type left by the middleware chain. Subscription resolvers take a
+//! final `emitter: *zrpc.Emitter(T)`, return void, and run until the
+//! subscription ends.
 //!
 //! Middleware is added with `use(Out, middleware)` and has the shape
 //!
-//!     fn (state: State, context: In, comptime next: t.Next(Out)) SomeError!void
+//!     fn (state: State, context: In, next: anytype) !@TypeOf(next).Output
 //!
-//! It continues by calling `next(state, out_context)`. Code after `next` runs
-//! once the rest of the chain has finished, so `defer` releases what the
-//! middleware acquired. Errors from later in the chain do not come back
-//! through `next`: they are recorded on the call, and `context.call.failed()`
-//! reports them. That keeps each middleware's error set to the errors it
-//! raises itself, so each procedure's `Error` is known at compile time.
+//! It continues with `return next.run(state, out_context)`, and sees the
+//! result or error of the rest of the chain as `next.run`'s return value.
+//! `defer` releases what the middleware acquired once the rest of the chain
+//! has finished, which for a subscription is when its stream ends.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 
-const Call = @import("Call.zig");
 const schema = @import("schema.zig");
 const json = @import("json.zig");
+const subscription = @import("subscription.zig");
 
-/// The context every middleware chain starts from.
-pub const BaseContext = struct {
-    call: *Call,
-};
+pub const Kind = enum { query, mutation, subscription };
 
 /// `Base` with one more field, `field_name: FieldType`. Middleware uses it to
 /// name the context it passes on:
 ///
-///     const SignedIn = zrpc.Mount(zrpc.BaseContext, "user", User);
+///     const SignedIn = zrpc.Mount(zrpc.adapters.http.Context, "user", User);
 pub fn Mount(comptime Base: type, comptime field_name: [:0]const u8, comptime FieldType: type) type {
     const info = switch (@typeInfo(Base)) {
         .@"struct" => |info| info,
@@ -69,15 +67,9 @@ pub fn extend(
     return extended;
 }
 
-/// The rest of the chain after a middleware. Middleware takes it as a
-/// `comptime` parameter, so the whole chain is fixed at compile time and
-/// every step is a direct call.
-pub fn NextFn(comptime State: type, comptime Context: type) type {
-    return fn (State, Context) void;
-}
-
 pub fn Builder(
     comptime State: type,
+    comptime BaseContext: type,
     comptime Context: type,
     comptime middlewares: []const type,
     comptime InputSchema: ?type,
@@ -92,39 +84,41 @@ pub fn Builder(
         /// generic over `next` and each has its own error set, so its shape is
         /// checked where the chain calls it.
         pub fn use(comptime NextContext: type, comptime middleware: anytype) type {
-            if (@typeInfo(@TypeOf(middleware)) != .@"fn") @compileError("middleware must be a function");
-            if (@typeInfo(NextContext) != .@"struct" or !@hasField(NextContext, "call") or @FieldType(NextContext, "call") != *Call) {
-                @compileError(@typeName(NextContext) ++ " must keep the `call` field of BaseContext; build it with zrpc.Mount");
-            }
+            const info = switch (@typeInfo(@TypeOf(middleware))) {
+                .@"fn" => |info| info,
+                else => @compileError("middleware must be a function"),
+            };
+            if (info.param_types.len != 3) @compileError("middleware must take (state, context, next)");
             const Middleware = struct {
                 pub const Output = NextContext;
                 pub const run = middleware;
             };
-            return Builder(State, NextContext, middlewares ++ &[_]type{Middleware}, InputSchema, OutputSchema);
+            return Builder(State, BaseContext, NextContext, middlewares ++ &[_]type{Middleware}, InputSchema, OutputSchema);
         }
 
         pub fn input(comptime Schema: type) type {
             assertSchema(Schema);
             if (InputSchema != null) @compileError("procedure already has an input schema");
-            return Builder(State, Context, middlewares, Schema, OutputSchema);
+            return Builder(State, BaseContext, Context, middlewares, Schema, OutputSchema);
         }
 
-        /// Validates what the resolver returns (or emits) before it is sent.
+        /// Validates what the resolver returns (or each value a subscription
+        /// yields) before it is sent.
         pub fn output(comptime Schema: type) type {
             assertSchema(Schema);
-            return Builder(State, Context, middlewares, InputSchema, Schema);
+            return Builder(State, BaseContext, Context, middlewares, InputSchema, Schema);
         }
 
         pub fn query(comptime resolver: anytype) type {
-            return Procedure(State, Context, .query, middlewares, InputSchema, OutputSchema, resolver);
+            return Procedure(State, BaseContext, Context, .query, middlewares, InputSchema, OutputSchema, resolver);
         }
 
         pub fn mutation(comptime resolver: anytype) type {
-            return Procedure(State, Context, .mutation, middlewares, InputSchema, OutputSchema, resolver);
+            return Procedure(State, BaseContext, Context, .mutation, middlewares, InputSchema, OutputSchema, resolver);
         }
 
         pub fn subscription(comptime resolver: anytype) type {
-            return Procedure(State, Context, .subscription, middlewares, InputSchema, OutputSchema, resolver);
+            return Procedure(State, BaseContext, Context, .subscription, middlewares, InputSchema, OutputSchema, resolver);
         }
     };
 }
@@ -135,8 +129,9 @@ pub fn isProcedure(comptime T: type) bool {
 
 fn Procedure(
     comptime ProcedureState: type,
+    comptime ProcedureContext: type,
     comptime ResolverContext: type,
-    comptime procedure_kind: Call.Kind,
+    comptime procedure_kind: Kind,
     comptime middlewares: []const type,
     comptime InputSchema: ?type,
     comptime OutputSchema: ?type,
@@ -147,51 +142,42 @@ fn Procedure(
         else => @compileError("a resolver must be a function"),
     };
     const has_input = InputSchema != null;
-    const expected_parameters: usize = 2 + @as(usize, @intFromBool(has_input)) + @intFromBool(procedure_kind == .subscription);
+    const is_subscription = procedure_kind == .subscription;
+    const expected_parameters: usize = 2 + @as(usize, @intFromBool(has_input)) + @intFromBool(is_subscription);
     if (resolver_info.param_types.len != expected_parameters) @compileError(std.fmt.comptimePrint(
         "{s} resolver must take {d} parameters: (state, context{s}{s})",
         .{
             @tagName(procedure_kind),
             expected_parameters,
             if (has_input) ", input" else "",
-            if (procedure_kind == .subscription) ", emitter" else "",
+            if (is_subscription) ", emitter" else "",
         },
     ));
     if (resolver_info.param_types[1].? != ResolverContext) @compileError(
         "the resolver takes context " ++ @typeName(resolver_info.param_types[1].?) ++
             " but the middleware chain produces " ++ @typeName(ResolverContext),
     );
-    const ReturnType = resolver_info.return_type.?;
-    const ResolverOutput = switch (@typeInfo(ReturnType)) {
-        .error_union => |info| info.payload,
-        else => ReturnType,
-    };
+    const ResolverOutput = Payload(resolver_info.return_type.?);
+    const EmitterType = if (is_subscription)
+        @typeInfo(resolver_info.param_types[expected_parameters - 1].?).pointer.child
+    else
+        void;
 
     return struct {
         pub const zrpc_procedure = {};
         pub const State = ProcedureState;
+        /// The base context the adapter passes in.
+        pub const Context = ProcedureContext;
         pub const kind = procedure_kind;
         pub const Input = if (InputSchema) |Schema| Schema.Output else void;
         /// What the client receives: the resolver's result, or each emitted value of a subscription.
-        pub const Output = if (procedure_kind == .subscription) EmitterType.Value else ResolverOutput;
+        pub const Output = if (is_subscription) EmitterType.Value else ResolverOutput;
         pub const output_schema = OutputSchema;
 
-        /// Every error `handle` can return: input parsing, each middleware's
-        /// own errors, the resolver's and output encoding's.
-        pub const Error = Error: {
-            var Union: type = error{InternalServerError} ||
-                ErrorOf(@TypeOf(storeInput(undefined))) ||
-                ErrorOf(@TypeOf(resolve(undefined, undefined)));
-            for (middlewares, 0..) |Middleware, index| {
-                Union = Union || ErrorOf(@TypeOf(Middleware.run(undefined, undefined, Link(index + 1).run)));
-            }
-            break :Error Union;
-        };
-
-        const EmitterType = if (procedure_kind == .subscription)
-            @typeInfo(resolver_info.param_types[expected_parameters - 1].?).pointer.child
-        else
-            void;
+        /// Every error `handle` can return: input parsing, the middleware
+        /// chain's, the resolver's and output encoding's.
+        pub const Error = error{ OutOfMemory, BadRequest, InternalServerError, MethodNotSupported } ||
+            ErrorOf(@TypeOf(Next(0).run(undefined, undefined, undefined)));
 
         comptime {
             if (has_input and resolver_info.param_types[2].? != Input) @compileError(
@@ -200,94 +186,82 @@ fn Procedure(
             if (OutputSchema) |Schema| if (Schema.Output != Output) @compileError(
                 "resolver output must be " ++ @typeName(Schema.Output) ++ " to match the output schema, found " ++ @typeName(Output),
             );
-            if (procedure_kind == .subscription and ResolverOutput != void) @compileError("a subscription resolver returns void");
+            if (is_subscription and ResolverOutput != void) @compileError("a subscription resolver returns void");
         }
 
-        /// Parses the input, then runs the middleware chain and the resolver,
-        /// leaving the result on `call`.
-        pub fn handle(call: *Call, state: State) Error!void {
-            try storeInput(call);
-            Link(0).run(state, .{ .call = call });
-            // Only links record errors, and each comes from a set in `Error`.
-            if (call.raised) |err| return @errorCast(err);
-            if (!call.resolved) {
-                call.failure = .{ .code = .INTERNAL_SERVER_ERROR, .message = "middleware returned without calling next" };
-                return error.InternalServerError;
+        /// Parses the input, then runs the middleware chain and the resolver.
+        /// Returns the encoded output of a query or mutation, `null` for void.
+        /// A subscription writes its events to `events` and returns `null`
+        /// once its resolver does. Everything allocated lives in `allocator`.
+        pub fn handle(
+            allocator: Allocator,
+            state: State,
+            context: Context,
+            raw_input: ?std.json.Value,
+            events: ?*subscription.EventSink,
+        ) Error!?[]const u8 {
+            const input: Input = if (InputSchema) |Schema|
+                Schema.parse(allocator, raw_input) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.BadRequest,
+                }
+            else {};
+            if (is_subscription) {
+                var emitter: EmitterType = .{
+                    .allocator = allocator,
+                    .sink = events orelse return error.MethodNotSupported,
+                    .check = checkEmitted,
+                };
+                try (Next(0){ .input = input, .emitter = &emitter }).run(state, context);
+                return null;
             }
-        }
-
-        /// Parses the input onto the arena, where the resolver's link reads it back.
-        fn storeInput(call: *Call) !void {
-            if (has_input) {
-                const input = try call.allocator.create(Input);
-                input.* = try parseInput(call);
-                call.input = input;
-            }
+            const result = try (Next(0){ .input = input, .emitter = {} }).run(state, context);
+            try checkOutput(allocator, result);
+            return if (Output == void) null else try json.encodeAlloc(allocator, result);
         }
 
         fn ContextAt(comptime index: usize) type {
-            return if (index == 0) BaseContext else middlewares[index - 1].Output;
+            return if (index == 0) Context else middlewares[index - 1].Output;
         }
 
-        /// Link `index` runs middleware `index` with `Link(index + 1).run` as its
-        /// `next`; the last link runs the resolver.
-        fn Link(comptime index: usize) type {
+        /// What middleware `index - 1` receives as `next`: running it runs
+        /// middleware `index`, or the resolver after the last middleware.
+        fn Next(comptime index: usize) type {
             return struct {
-                fn run(state: State, context: ContextAt(index)) void {
-                    if (index == middlewares.len) {
-                        resolve(state, context) catch |err| context.call.raise(err);
-                    } else {
-                        middlewares[index].run(state, context, Link(index + 1).run) catch |err| context.call.raise(err);
-                    }
+                input: Input,
+                emitter: if (is_subscription) *EmitterType else void,
+
+                /// What the rest of the chain returns.
+                pub const Output = ResolverOutput;
+
+                pub fn run(next: @This(), state: State, context: ContextAt(index)) !ResolverOutput {
+                    return if (index == middlewares.len)
+                        callResolver(state, context, next)
+                    else
+                        middlewares[index].run(state, context, Next(index + 1){ .input = next.input, .emitter = next.emitter });
                 }
             };
         }
 
-        fn resolve(state: State, context: ResolverContext) !void {
-            const call = context.call;
-            var arguments: std.meta.ArgsTuple(@TypeOf(resolver)) = undefined;
-            arguments[0] = state;
-            arguments[1] = context;
-            if (has_input) arguments[2] = @as(*const Input, @ptrCast(@alignCast(call.input.?))).*;
-
-            if (procedure_kind == .subscription) {
-                const sink = call.events orelse return error.MethodNotSupported;
-                var emitter: EmitterType = .{ .call = call, .sink = sink, .check = checkEmitted };
-                arguments[expected_parameters - 1] = &emitter;
-                try unwrap(@call(.auto, resolver, arguments));
-            } else {
-                const result = try unwrap(@call(.auto, resolver, arguments));
-                try checkOutput(call, result);
-                call.output = if (Output == void) null else try json.encodeAlloc(call.allocator, result);
+        fn callResolver(state: State, context: ResolverContext, next: Next(middlewares.len)) !ResolverOutput {
+            if (is_subscription) {
+                return if (has_input) resolver(state, context, next.input, next.emitter) else resolver(state, context, next.emitter);
             }
-            call.resolved = true;
+            return if (has_input) resolver(state, context, next.input) else resolver(state, context);
         }
 
-        fn parseInput(call: *Call) error{ OutOfMemory, BadRequest }!Input {
-            return InputSchema.?.parse(call.allocator, call.raw_input) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    call.failure = .{ .code = .BAD_REQUEST, .message = @errorName(err) };
-                    return error.BadRequest;
-                },
-            };
-        }
-
-        fn checkOutput(call: *Call, value: Output) error{ OutOfMemory, InternalServerError }!void {
+        fn checkOutput(allocator: Allocator, value: Output) error{ OutOfMemory, InternalServerError }!void {
             const Schema = OutputSchema orelse return;
-            const encoded = try json.toValue(call.allocator, value);
-            _ = Schema.parse(call.allocator, encoded) catch |err| switch (err) {
+            const encoded = try json.toValue(allocator, value);
+            _ = Schema.parse(allocator, encoded) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    call.failure = .{ .code = .INTERNAL_SERVER_ERROR, .message = @errorName(err) };
-                    return error.InternalServerError;
-                },
+                else => return error.InternalServerError,
             };
         }
 
         /// `checkOutput` with the signature `Emitter` stores.
-        fn checkEmitted(call: *Call, value: Output) anyerror!void {
-            return checkOutput(call, value);
+        fn checkEmitted(allocator: Allocator, value: Output) anyerror!void {
+            return checkOutput(allocator, value);
         }
     };
 }
@@ -298,11 +272,6 @@ fn ErrorOf(comptime T: type) type {
         .error_union => |info| info.error_set,
         else => error{},
     };
-}
-
-/// `result` as an error union, so callers can `try` resolvers that cannot fail.
-fn unwrap(result: anytype) ErrorOf(@TypeOf(result))!Payload(@TypeOf(result)) {
-    return result;
 }
 
 fn Payload(comptime T: type) type {

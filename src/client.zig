@@ -11,7 +11,7 @@ const Writer = std.Io.Writer;
 const errors = @import("errors.zig");
 const json = @import("json.zig");
 const procedure = @import("procedure.zig");
-const Request = @import("Request.zig");
+const url_encoding = @import("url.zig");
 const EventReader = @import("subscription.zig").EventReader;
 
 /// An error the server sent back.
@@ -105,7 +105,7 @@ pub fn Client(comptime AppRouter: type) type {
             url.writer.print("{s}/{s}", .{ self.base_url, @tagName(path) }) catch return error.OutOfMemory;
             if (input_in_query and @TypeOf(input) != void) {
                 url.writer.writeAll("?input=") catch return error.OutOfMemory;
-                Request.percentEncode(&url.writer, try json.encodeAlloc(arena, input)) catch return error.OutOfMemory;
+                url_encoding.percentEncode(&url.writer, try json.encodeAlloc(arena, input)) catch return error.OutOfMemory;
             }
             return url.written();
         }

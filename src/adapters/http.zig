@@ -9,8 +9,10 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const Header = std.http.Header;
 
-const Request = @import("../Request.zig");
-const resolve = @import("../resolve.zig");
+const url = @import("../url.zig");
+
+pub const Context = @import("http/Context.zig");
+pub const resolve = @import("http/resolve.zig");
 
 pub fn Options(comptime AppRouter: type) type {
     return struct {
@@ -55,7 +57,7 @@ pub fn Server(comptime AppRouter: type) type {
             while (true) {
                 var request = server.receiveHead() catch return;
                 const keep_alive = request.head.keep_alive;
-                self.serveRequest(&request) catch |err| switch (err) {
+                self.serveRequest(&request, stream.socket.address) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
                     else => return,
                 };
@@ -63,13 +65,14 @@ pub fn Server(comptime AppRouter: type) type {
             }
         }
 
-        fn serveRequest(self: *const Self, http_request: *std.http.Server.Request) !void {
+        fn serveRequest(self: *const Self, http_request: *std.http.Server.Request, peer: Io.net.IpAddress) !void {
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena.deinit();
             const allocator = arena.allocator();
 
             // Reading the body invalidates the strings in the head, so copy them first.
             const method = http_request.head.method;
+            const version = http_request.head.version;
             const target = try allocator.dupe(u8, http_request.head.target);
             var headers: std.ArrayList(Header) = .empty;
             var header_iterator = http_request.iterateHeaders();
@@ -103,16 +106,17 @@ pub fn Server(comptime AppRouter: type) type {
                 };
             }
 
-            const request: Request = .{
+            const context: Context = .{
                 .allocator = allocator,
                 .io = self.io,
                 .method = method,
-                .path = try Request.percentDecode(allocator, target_path[prefix.len + 1 ..]),
+                .version = version,
+                .path = try url.percentDecode(allocator, target_path[prefix.len + 1 ..]),
                 .query = if (query_start < target.len) target[query_start + 1 ..] else "",
                 .headers = headers.items,
-                .body = body,
+                .peer = peer,
             };
-            try resolve.handle(AppRouter, self.options.resolve, &request, responder.interface());
+            try resolve.handle(AppRouter, self.options.resolve, context, body, responder.interface());
         }
     };
 }
@@ -147,7 +151,7 @@ const Responder = struct {
 
     fn send(responder: *Responder, status: u16, headers: []const Header, body: []const u8) !void {
         try responder.http_request.respond(body, .{
-            .status = @enumFromInt(status),
+            .status = @fromBackingInt(@intCast(status)),
             .extra_headers = responder.withCors(headers),
         });
     }

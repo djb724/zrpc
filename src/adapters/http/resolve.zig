@@ -1,5 +1,5 @@
-//! The transport-independent server: turns a `Request` into a tRPC v11
-//! response written through a `Responder`.
+//! tRPC v11 over HTTP: turns a request into a response written through a
+//! `Responder`, independent of the HTTP server that received it.
 //!
 //!   - queries are GET, mutations POST, subscriptions GET answered with SSE
 //!   - `?batch=1` runs comma-separated paths with inputs keyed "0", "1", ...
@@ -11,11 +11,10 @@ const Writer = std.Io.Writer;
 const Stringify = std.json.Stringify;
 const Header = std.http.Header;
 
-const Call = @import("Call.zig");
-const Request = @import("Request.zig");
-const errors = @import("errors.zig");
-const json = @import("json.zig");
-const subscription = @import("subscription.zig");
+const Context = @import("Context.zig");
+const errors = @import("../../errors.zig");
+const procedure = @import("../../procedure.zig");
+const subscription = @import("../../subscription.zig");
 const Failure = errors.Failure;
 
 /// How a transport sends what `handle` produces.
@@ -42,7 +41,7 @@ pub fn Options(comptime AppRouter: type) type {
         allow_batching: bool = true,
         max_batch_size: ?usize = null,
         /// Observes every failure, for logging.
-        onError: ?*const fn (request: *const Request, path: ?[]const u8, failure: Failure) void = null,
+        onError: ?*const fn (context: *const Context, path: []const u8, failure: Failure) void = null,
     };
 }
 
@@ -60,51 +59,51 @@ const event_stream_headers = [_]Header{
 
 const Planned = struct {
     path: []const u8,
-    kind: ?Call.Kind = null,
+    kind: ?procedure.Kind = null,
     raw_input: ?std.json.Value = null,
     failure: ?Failure = null,
     output: ?[]const u8 = null,
 };
 
-pub fn handle(comptime AppRouter: type, options: Options(AppRouter), request: *const Request, responder: Responder) !void {
-    const allocator = request.allocator;
-    if (request.method == .HEAD) return responder.vtable.respond(responder.context, 204, json_headers[1..], "");
+/// Answers one request. `body` is the request's body, empty when it has none.
+pub fn handle(comptime AppRouter: type, options: Options(AppRouter), context: Context, body: []const u8, responder: Responder) !void {
+    if (AppRouter.Context != Context) @compileError("the HTTP adapter serves routers made with zrpc.init(State, zrpc.adapters.http.Context)");
+    const allocator = context.allocator;
+    if (context.method == .HEAD) return responder.vtable.respond(responder.context, 204, json_headers[1..], "");
 
-    const is_batch = std.mem.eql(u8, (try request.queryParam("batch")) orelse "", "1");
+    const is_batch = std.mem.eql(u8, (try context.queryParam("batch")) orelse "", "1");
     var calls: std.ArrayList(Planned) = .empty;
     if (is_batch) {
-        var paths = std.mem.splitScalar(u8, request.path, ',');
+        var paths = std.mem.splitScalar(u8, context.path, ',');
         while (paths.next()) |path| try calls.append(allocator, .{ .path = path });
     } else {
-        try calls.append(allocator, .{ .path = request.path });
+        try calls.append(allocator, .{ .path = context.path });
     }
 
-    if (requestFailure(options, request, is_batch, calls.items.len)) |failure| {
+    if (requestFailure(options, context, is_batch, calls.items.len)) |failure| {
         for (calls.items) |*call| call.failure = failure;
     } else {
-        try planCalls(AppRouter, request, is_batch, calls.items);
+        try planCalls(AppRouter, context, body, is_batch, calls.items);
     }
 
     if (!is_batch and calls.items[0].failure == null and calls.items[0].kind == .subscription) {
-        return streamSubscription(AppRouter, options, request, responder, &calls.items[0]);
+        return streamSubscription(AppRouter, options, context, responder, calls.items[0]);
     }
 
     for (calls.items) |*planned| {
         if (planned.failure != null) continue;
-        var call = newCall(request, planned);
-        AppRouter.lookup(planned.path).?.handle(&call, options.state) catch |err| {
-            planned.failure = call.failureFor(err);
+        planned.output = AppRouter.lookup(planned.path).?.handle(allocator, options.state, context, planned.raw_input, null) catch |err| {
+            planned.failure = Failure.fromError(err);
             continue;
         };
-        planned.output = call.output;
     }
 
     for (calls.items) |planned| {
-        if (planned.failure) |failure| if (options.onError) |onError| onError(request, planned.path, failure);
+        if (planned.failure) |failure| if (options.onError) |onError| onError(&context, planned.path, failure);
     }
 
-    var body: Writer.Allocating = .init(allocator);
-    var stringify: Stringify = .{ .writer = &body.writer };
+    var response_body: Writer.Allocating = .init(allocator);
+    var stringify: Stringify = .{ .writer = &response_body.writer };
     if (is_batch) {
         try stringify.beginArray();
         for (calls.items) |planned| try writeEnvelope(&stringify, planned);
@@ -112,15 +111,15 @@ pub fn handle(comptime AppRouter: type, options: Options(AppRouter), request: *c
     } else {
         try writeEnvelope(&stringify, calls.items[0]);
     }
-    try responder.vtable.respond(responder.context, batchStatus(calls.items), &json_headers, body.written());
+    try responder.vtable.respond(responder.context, batchStatus(calls.items), &json_headers, response_body.written());
 }
 
-fn requestFailure(options: anytype, request: *const Request, is_batch: bool, call_count: usize) ?Failure {
+fn requestFailure(options: anytype, context: Context, is_batch: bool, call_count: usize) ?Failure {
     if (is_batch and !options.allow_batching) return .{ .code = .BAD_REQUEST, .message = "Batching is not enabled on the server" };
     if (options.max_batch_size) |maximum| if (call_count > maximum) {
         return .{ .code = .BAD_REQUEST, .message = "Batch call exceeds maximum size" };
     };
-    switch (request.method) {
+    switch (context.method) {
         .GET, .POST => {},
         else => return .{ .code = .METHOD_NOT_SUPPORTED, .message = "Unsupported request method" },
     }
@@ -128,11 +127,11 @@ fn requestFailure(options: anytype, request: *const Request, is_batch: bool, cal
 }
 
 /// Finds each call's procedure and input, recording any failure on the call.
-fn planCalls(comptime AppRouter: type, request: *const Request, is_batch: bool, calls: []Planned) !void {
-    const allocator = request.allocator;
-    const input_text: ?[]const u8 = if (request.method == .GET)
-        try request.queryParam("input")
-    else if (request.body.len > 0) request.body else null;
+fn planCalls(comptime AppRouter: type, context: Context, body: []const u8, is_batch: bool, calls: []Planned) !void {
+    const allocator = context.allocator;
+    const input_text: ?[]const u8 = if (context.method == .GET)
+        try context.queryParam("input")
+    else if (body.len > 0) body else null;
 
     var input: ?std.json.Value = null;
     if (input_text) |text| if (text.len > 0) {
@@ -149,7 +148,7 @@ fn planCalls(comptime AppRouter: type, request: *const Request, is_batch: bool, 
         return;
     }
 
-    var batch_kind: ?Call.Kind = null;
+    var batch_kind: ?procedure.Kind = null;
     for (calls, 0..) |*call, index| {
         if (is_batch) {
             if (input) |inputs| call.raw_input = inputs.object.get(try std.fmt.allocPrint(allocator, "{d}", .{index}));
@@ -164,11 +163,11 @@ fn planCalls(comptime AppRouter: type, request: *const Request, is_batch: bool, 
         call.kind = handler.kind;
 
         const accepted_method: std.http.Method = if (handler.kind == .mutation) .POST else .GET;
-        if (request.method != accepted_method) {
+        if (context.method != accepted_method) {
             call.failure = .{ .code = .METHOD_NOT_SUPPORTED, .message = try std.fmt.allocPrint(
                 allocator,
                 "Unsupported {s}-request to {s} procedure at path \"{s}\"",
-                .{ @tagName(request.method), @tagName(handler.kind), call.path },
+                .{ @tagName(context.method), @tagName(handler.kind), call.path },
             ) };
         } else if (is_batch and handler.kind == .subscription) {
             call.failure = .{ .code = .BAD_REQUEST, .message = "Cannot batch subscription calls" };
@@ -177,57 +176,45 @@ fn planCalls(comptime AppRouter: type, request: *const Request, is_batch: bool, 
         }
         batch_kind = batch_kind orelse handler.kind;
 
-        if (handler.kind == .subscription) call.raw_input = try withLastEventId(request, call.raw_input);
+        if (handler.kind == .subscription) call.raw_input = try withLastEventId(context, call.raw_input);
     }
 }
 
 /// Passes a reconnecting client's last event id to the subscription as `input.lastEventId`.
-fn withLastEventId(request: *const Request, raw_input: ?std.json.Value) !?std.json.Value {
-    const last_event_id = request.header("last-event-id") orelse
-        (try request.queryParam("lastEventId")) orelse
-        (try request.queryParam("Last-Event-Id")) orelse
+fn withLastEventId(context: Context, raw_input: ?std.json.Value) !?std.json.Value {
+    const last_event_id = context.header("last-event-id") orelse
+        (try context.queryParam("lastEventId")) orelse
+        (try context.queryParam("Last-Event-Id")) orelse
         return raw_input;
     var object: std.json.ObjectMap = .empty;
     if (raw_input) |input| switch (input) {
-        .object => |existing| object = try existing.clone(request.allocator),
+        .object => |existing| object = try existing.clone(context.allocator),
         else => return raw_input,
     };
-    try object.put(request.allocator, "lastEventId", .{ .string = last_event_id });
+    try object.put(context.allocator, "lastEventId", .{ .string = last_event_id });
     return .{ .object = object };
 }
 
-fn newCall(request: *const Request, planned: *const Planned) Call {
-    return .{
-        .allocator = request.allocator,
-        .io = request.io,
-        .request = request,
-        .path = planned.path,
-        .kind = planned.kind.?,
-        .raw_input = planned.raw_input,
-    };
-}
-
+/// Runs a subscription, streaming what it emits as server-sent events.
 fn streamSubscription(
     comptime AppRouter: type,
     options: Options(AppRouter),
-    request: *const Request,
+    context: Context,
     responder: Responder,
-    planned: *Planned,
+    planned: Planned,
 ) !void {
     const writer = try responder.vtable.startStream(responder.context, &event_stream_headers);
     defer responder.vtable.endStream(responder.context) catch {};
     var sink: subscription.EventSink = .{ .writer = writer, .context = responder.context, .flushFn = responder.vtable.flush };
     sink.send(.{ .name = subscription.connected_event, .data = "{}" }) catch return;
 
-    var call = newCall(request, planned);
-    call.events = &sink;
-    AppRouter.lookup(planned.path).?.handle(&call, options.state) catch |err| {
+    _ = AppRouter.lookup(planned.path).?.handle(context.allocator, options.state, context, planned.raw_input, &sink) catch |err| {
         if (err == error.Canceled) return;
-        const failure = call.failureFor(err);
-        if (options.onError) |onError| onError(request, planned.path, failure);
-        var shape: Writer.Allocating = .init(request.allocator);
+        const failure = Failure.fromError(err);
+        if (options.onError) |onError| onError(&context, planned.path, failure);
+        var shape: Writer.Allocating = .init(context.allocator);
         var stringify: Stringify = .{ .writer = &shape.writer };
-        try writeErrorShape(&stringify, failure, planned.path);
+        try errors.writeShape(&stringify, failure, planned.path);
         sink.send(.{ .name = subscription.serialized_error_event, .data = shape.written() }) catch {};
         return;
     };
@@ -238,7 +225,7 @@ fn writeEnvelope(stringify: *Stringify, planned: Planned) Writer.Error!void {
     try stringify.beginObject();
     if (planned.failure) |failure| {
         try stringify.objectField("error");
-        try writeErrorShape(stringify, failure, planned.path);
+        try errors.writeShape(stringify, failure, planned.path);
     } else {
         try stringify.objectField("result");
         try stringify.beginObject();
@@ -250,27 +237,6 @@ fn writeEnvelope(stringify: *Stringify, planned: Planned) Writer.Error!void {
         }
         try stringify.endObject();
     }
-    try stringify.endObject();
-}
-
-/// `{"message", "code", "data": {"code", "httpStatus", "path"}}`
-pub fn writeErrorShape(stringify: *Stringify, failure: Failure, path: ?[]const u8) Writer.Error!void {
-    try stringify.beginObject();
-    try stringify.objectField("message");
-    try stringify.write(failure.message);
-    try stringify.objectField("code");
-    try stringify.write(failure.code.jsonRpcCode());
-    try stringify.objectField("data");
-    try stringify.beginObject();
-    try stringify.objectField("code");
-    try stringify.write(@tagName(failure.code));
-    try stringify.objectField("httpStatus");
-    try stringify.write(failure.code.httpStatus());
-    if (path) |known| {
-        try stringify.objectField("path");
-        try stringify.write(known);
-    }
-    try stringify.endObject();
     try stringify.endObject();
 }
 

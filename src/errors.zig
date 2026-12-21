@@ -2,6 +2,8 @@
 //! HTTP statuses and Zig error names.
 
 const std = @import("std");
+const Writer = std.Io.Writer;
+const Stringify = std.json.Stringify;
 
 pub const Code = enum {
     PARSE_ERROR,
@@ -131,6 +133,28 @@ pub const Failure = struct {
     }
 };
 
+/// Writes `failure` in tRPC's error shape:
+/// `{"message", "code", "data": {"code", "httpStatus", "path"}}`
+pub fn writeShape(stringify: *Stringify, failure: Failure, path: ?[]const u8) Writer.Error!void {
+    try stringify.beginObject();
+    try stringify.objectField("message");
+    try stringify.write(failure.message);
+    try stringify.objectField("code");
+    try stringify.write(failure.code.jsonRpcCode());
+    try stringify.objectField("data");
+    try stringify.beginObject();
+    try stringify.objectField("code");
+    try stringify.write(@tagName(failure.code));
+    try stringify.objectField("httpStatus");
+    try stringify.write(failure.code.httpStatus());
+    if (path) |known| {
+        try stringify.objectField("path");
+        try stringify.write(known);
+    }
+    try stringify.endObject();
+    try stringify.endObject();
+}
+
 fn zigErrorName(comptime code_name: []const u8) []const u8 {
     comptime {
         var name: []const u8 = "";
@@ -154,7 +178,7 @@ const codes_by_error_name = map: {
     const info = @typeInfo(Code).@"enum";
     var entries: [info.field_names.len]struct { []const u8, Code } = undefined;
     for (info.field_names, info.field_values, &entries) |name, value, *entry| {
-        entry.* = .{ zigErrorName(name), @enumFromInt(value) };
+        entry.* = .{ zigErrorName(name), @fromBackingInt(@intCast(value)) };
     }
     break :map std.StaticStringMap(Code).initComptime(entries);
 };

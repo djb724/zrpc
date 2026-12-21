@@ -6,9 +6,9 @@
 //! `event: return` or `event: serialized-error`.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-const Call = @import("Call.zig");
 const json = @import("json.zig");
 
 pub const connected_event = "connected";
@@ -45,10 +45,11 @@ pub const EventSink = struct {
 /// Handed to a subscription resolver to send values to the client.
 pub fn Emitter(comptime T: type) type {
     return struct {
-        call: *Call,
+        /// The request's allocator.
+        allocator: Allocator,
         sink: *EventSink,
         /// Validates each value against the procedure's output schema, if any.
-        check: *const fn (call: *Call, value: T) anyerror!void,
+        check: *const fn (allocator: Allocator, value: T) anyerror!void,
 
         const Self = @This();
         pub const Value = T;
@@ -66,9 +67,9 @@ pub fn Emitter(comptime T: type) type {
         }
 
         fn send(self: *Self, value: T, id: ?[]const u8) anyerror!void {
-            try self.check(self.call, value);
-            const data = try json.encodeAlloc(self.call.allocator, value);
-            defer self.call.allocator.free(data);
+            try self.check(self.allocator, value);
+            const data = try json.encodeAlloc(self.allocator, value);
+            defer self.allocator.free(data);
             try self.sink.send(.{ .data = data, .id = id });
         }
     };

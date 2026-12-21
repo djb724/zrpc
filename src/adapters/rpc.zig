@@ -18,11 +18,22 @@ const Io = std.Io;
 const Writer = Io.Writer;
 const Stringify = std.json.Stringify;
 
-const Call = @import("../Call.zig");
-const Request = @import("../Request.zig");
 const errors = @import("../errors.zig");
-const resolve = @import("../resolve.zig");
+const procedure = @import("../procedure.zig");
 const Failure = errors.Failure;
+
+/// The base context of procedures served over JSON-RPC.
+pub const Context = struct {
+    /// Freed when the message has been answered.
+    allocator: Allocator,
+    io: Io,
+    /// The request's id; `null` for a notification, which gets no response.
+    id: ?std.json.Value,
+    /// The procedure path.
+    method: []const u8,
+    /// The client's address; `null` when not served from a socket.
+    peer: ?Io.net.IpAddress = null,
+};
 
 pub fn Options(comptime AppRouter: type) type {
     return struct {
@@ -31,8 +42,9 @@ pub fn Options(comptime AppRouter: type) type {
         max_batch_size: ?usize = null,
         /// Longer lines are answered with `PAYLOAD_TOO_LARGE` by `Server.serveConnection`.
         max_message_size: usize = 1 << 20,
-        /// Observes every failure, for logging.
-        onError: ?*const fn (request: *const Request, path: ?[]const u8, failure: Failure) void = null,
+        /// Observes every failure, for logging. `context` is `null` when the
+        /// failed request was not a valid procedure call.
+        onError: ?*const fn (context: ?*const Context, failure: Failure) void = null,
     };
 }
 
@@ -65,15 +77,16 @@ pub fn Server(comptime AppRouter: type) type {
             var send_buffer: [16 * 1024]u8 = undefined;
             var stream_reader = stream.reader(self.io, receive_buffer);
             var stream_writer = stream.writer(self.io, &send_buffer);
-            self.serveStream(&stream_reader.interface, &stream_writer.interface) catch {
+            self.serveStream(stream.socket.address, &stream_reader.interface, &stream_writer.interface) catch {
                 if (stream_reader.err) |err| if (err == error.Canceled) return error.Canceled;
                 if (stream_writer.err) |err| if (err == error.Canceled) return error.Canceled;
             };
         }
 
         /// Answers each line of `reader` on `writer` until the stream ends.
-        /// A message must fit in `reader`'s buffer.
-        pub fn serveStream(self: *const Self, reader: *Io.Reader, writer: *Writer) !void {
+        /// A message must fit in `reader`'s buffer. `peer` is the client's
+        /// address, when there is one.
+        pub fn serveStream(self: *const Self, peer: ?Io.net.IpAddress, reader: *Io.Reader, writer: *Writer) !void {
             var arena: std.heap.ArenaAllocator = .init(self.gpa);
             defer arena.deinit();
             while (true) : (_ = arena.reset(.retain_capacity)) {
@@ -92,7 +105,7 @@ pub fn Server(comptime AppRouter: type) type {
                 } orelse return;
                 const message = std.mem.trim(u8, line, " \t\r");
                 if (message.len == 0) continue;
-                if (try handleMessage(AppRouter, self.options, arena.allocator(), self.io, message, writer)) {
+                if (try handleMessage(AppRouter, self.options, arena.allocator(), self.io, peer, message, writer)) {
                     try writer.writeByte('\n');
                     try writer.flush();
                 }
@@ -105,7 +118,7 @@ const Planned = struct {
     /// `null` for a notification.
     id: ?std.json.Value,
     path: ?[]const u8 = null,
-    kind: Call.Kind = .query,
+    kind: procedure.Kind = .query,
     params: ?std.json.Value = null,
     failure: ?Failure = null,
     output: ?[]const u8 = null,
@@ -118,9 +131,11 @@ pub fn handleMessage(
     options: Options(AppRouter),
     allocator: Allocator,
     io: Io,
+    peer: ?Io.net.IpAddress,
     message: []const u8,
     writer: *Writer,
 ) !bool {
+    if (AppRouter.Context != Context) @compileError("the JSON-RPC adapter serves routers made with zrpc.init(State, zrpc.adapters.rpc.Context)");
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, allocator, message, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -141,23 +156,23 @@ pub fn handleMessage(
     };
 
     const calls = try allocator.alloc(Planned, values.len);
-    var paths: std.ArrayList(u8) = .empty;
-    for (values, calls) |value, *call| {
-        call.* = try plan(AppRouter, allocator, value);
-        if (call.path) |path| {
-            if (paths.items.len > 0) try paths.append(allocator, ',');
-            try paths.appendSlice(allocator, path);
-        }
-    }
+    for (values, calls) |value, *call| call.* = try plan(AppRouter, allocator, value);
 
-    const request: Request = .{
-        .allocator = allocator,
-        .io = io,
-        .method = .POST,
-        .path = paths.items,
-        .body = message,
-    };
-    try runCalls(AppRouter, options, &request, calls);
+    for (calls) |*planned| {
+        const path = planned.path orelse {
+            if (options.onError) |onError| onError(null, planned.failure.?);
+            continue;
+        };
+        const context: Context = .{ .allocator = allocator, .io = io, .id = planned.id, .method = path, .peer = peer };
+        if (planned.failure == null) {
+            if (AppRouter.lookup(path).?.handle(allocator, options.state, context, planned.params, null)) |output| {
+                planned.output = output;
+            } else |err| {
+                planned.failure = Failure.fromError(err);
+            }
+        }
+        if (planned.failure) |failure| if (options.onError) |onError| onError(&context, failure);
+    }
 
     var response_count: usize = 0;
     for (calls) |call| {
@@ -200,29 +215,6 @@ fn plan(comptime AppRouter: type, allocator: Allocator, value: std.json.Value) !
     return planned;
 }
 
-fn runCalls(comptime AppRouter: type, options: Options(AppRouter), request: *const Request, calls: []Planned) !void {
-    for (calls) |*planned| {
-        if (planned.failure != null) continue;
-        var call: Call = .{
-            .allocator = request.allocator,
-            .io = request.io,
-            .request = request,
-            .path = planned.path.?,
-            .kind = planned.kind,
-            .raw_input = planned.params,
-        };
-        AppRouter.lookup(planned.path.?).?.handle(&call, options.state) catch |err| {
-            planned.failure = call.failureFor(err);
-            continue;
-        };
-        planned.output = call.output;
-    }
-
-    if (options.onError) |onError| for (calls) |planned| {
-        if (planned.failure) |failure| onError(request, planned.path, failure);
-    };
-}
-
 fn writeResponse(stringify: *Stringify, planned: Planned) Writer.Error!void {
     try stringify.beginObject();
     try stringify.objectField("jsonrpc");
@@ -231,7 +223,7 @@ fn writeResponse(stringify: *Stringify, planned: Planned) Writer.Error!void {
     try stringify.write(planned.id.?);
     if (planned.failure) |failure| {
         try stringify.objectField("error");
-        try resolve.writeErrorShape(stringify, failure, planned.path);
+        try errors.writeShape(stringify, failure, planned.path);
     } else {
         try stringify.objectField("result");
         if (planned.output) |output| {
