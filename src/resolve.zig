@@ -37,8 +37,8 @@ pub const Responder = struct {
 
 pub fn Options(comptime AppRouter: type) type {
     return struct {
-        /// Builds the context shared by every call of one request.
-        createContext: *const fn (request: *const Request) anyerror!AppRouter.Context,
+        /// Passed to every procedure.
+        state: AppRouter.State,
         allow_batching: bool = true,
         max_batch_size: ?usize = null,
         /// Observes every failure, for logging.
@@ -85,26 +85,14 @@ pub fn handle(comptime AppRouter: type, options: Options(AppRouter), request: *c
         try planCalls(AppRouter, request, is_batch, calls.items);
     }
 
-    var context: AppRouter.Context = undefined;
-    if (anyRunnable(calls.items)) {
-        if (options.createContext(request)) |created| {
-            context = created;
-        } else |err| {
-            const failure = Failure.fromError(err);
-            for (calls.items) |*call| {
-                if (call.failure == null) call.failure = failure;
-            }
-        }
-    }
-
     if (!is_batch and calls.items[0].failure == null and calls.items[0].kind == .subscription) {
-        return streamSubscription(AppRouter, options, request, responder, &calls.items[0], context);
+        return streamSubscription(AppRouter, options, request, responder, &calls.items[0]);
     }
 
     for (calls.items) |*planned| {
         if (planned.failure != null) continue;
         var call = newCall(request, planned);
-        AppRouter.lookup(planned.path).?.handle(&call, context) catch |err| {
+        AppRouter.lookup(planned.path).?.handle(&call, options.state) catch |err| {
             planned.failure = call.failureFor(err);
             continue;
         };
@@ -208,11 +196,6 @@ fn withLastEventId(request: *const Request, raw_input: ?std.json.Value) !?std.js
     return .{ .object = object };
 }
 
-fn anyRunnable(calls: []const Planned) bool {
-    for (calls) |call| if (call.failure == null) return true;
-    return false;
-}
-
 fn newCall(request: *const Request, planned: *const Planned) Call {
     return .{
         .allocator = request.allocator,
@@ -230,7 +213,6 @@ fn streamSubscription(
     request: *const Request,
     responder: Responder,
     planned: *Planned,
-    context: AppRouter.Context,
 ) !void {
     const writer = try responder.vtable.startStream(responder.context, &event_stream_headers);
     defer responder.vtable.endStream(responder.context) catch {};
@@ -239,7 +221,7 @@ fn streamSubscription(
 
     var call = newCall(request, planned);
     call.events = &sink;
-    AppRouter.lookup(planned.path).?.handle(&call, context) catch |err| {
+    AppRouter.lookup(planned.path).?.handle(&call, options.state) catch |err| {
         if (err == error.Canceled) return;
         const failure = call.failureFor(err);
         if (options.onError) |onError| onError(request, planned.path, failure);

@@ -5,16 +5,17 @@
 const std = @import("std");
 const zrpc = @import("zrpc");
 const z = zrpc.z;
-const Call = zrpc.Call;
 
-const Context = struct { user: ?[]const u8 };
-const SignedInContext = struct { user: []const u8 };
+const State = struct {};
+const Context = zrpc.BaseContext;
+const SignedInContext = zrpc.Mount(Context, "user", []const u8);
 
-const t = zrpc.init(Context);
+const t = zrpc.init(State);
 
-fn requireUser(call: *Call, context: Context, next: anytype) anyerror!void {
-    const user = context.user orelse return call.fail(.UNAUTHORIZED, "sign in first", .{});
-    return next.run(SignedInContext{ .user = user });
+fn requireUser(state: State, context: Context, comptime next: t.Next(SignedInContext)) zrpc.Error!void {
+    const user = context.call.request.header("authorization") orelse
+        return context.call.fail(.UNAUTHORIZED, "sign in first", .{});
+    next(state, zrpc.extend(Context, context, "user", user));
 }
 
 const Shape = z.discriminatedUnion("kind", .{
@@ -27,13 +28,13 @@ const TickInput = z.object(.{
     .lastEventId = z.optional(z.string(.{})),
 });
 
-fn greet(call: *Call, context: Context, input: GreetInput.Output) ![]const u8 {
-    _ = context;
-    return std.fmt.allocPrint(call.allocator, "hello {s}", .{input.name});
+fn greet(state: State, context: Context, input: GreetInput.Output) ![]const u8 {
+    _ = state;
+    return std.fmt.allocPrint(context.call.allocator, "hello {s}", .{input.name});
 }
 
-fn area(call: *Call, context: Context, shape: Shape.Output) !f64 {
-    _ = call;
+fn area(state: State, context: Context, shape: Shape.Output) !f64 {
+    _ = state;
     _ = context;
     return switch (shape) {
         .circle => |circle| std.math.pi * circle.radius * circle.radius,
@@ -41,13 +42,14 @@ fn area(call: *Call, context: Context, shape: Shape.Output) !f64 {
     };
 }
 
-fn whoAmI(call: *Call, context: SignedInContext) ![]const u8 {
-    _ = call;
+fn whoAmI(state: State, context: SignedInContext) ![]const u8 {
+    _ = state;
     return context.user;
 }
 
-fn ticks(call: *Call, context: Context, input: TickInput.Output, emitter: *zrpc.Emitter(u32)) !void {
-    _ = context;
+fn ticks(state: State, context: Context, input: TickInput.Output, emitter: *zrpc.Emitter(u32)) !void {
+    _ = state;
+    const call = context.call;
     const start = if (input.lastEventId) |id| (std.fmt.parseInt(u32, id, 10) catch 0) + 1 else 1;
     for (start..input.count + 1) |tick| {
         try std.Io.sleep(call.io, .fromMilliseconds(100), .awake);
@@ -61,13 +63,10 @@ const AppRouter = t.router(.{
     .geometry = t.router(.{
         .area = t.procedure.input(Shape).mutation(area),
     }),
-    .whoAmI = t.procedure.use(requireUser).query(whoAmI),
+    .whoAmI = t.procedure.use(SignedInContext, requireUser).query(whoAmI),
     .ticks = t.procedure.input(TickInput).subscription(ticks),
 });
 
-fn createContext(request: *const zrpc.Request) anyerror!Context {
-    return .{ .user = request.header("authorization") };
-}
 
 fn logError(request: *const zrpc.Request, path: ?[]const u8, failure: zrpc.Failure) void {
     _ = request;
@@ -81,7 +80,7 @@ pub fn main(init: std.process.Init) !void {
     defer listener.deinit(io);
     std.log.info("listening on http://127.0.0.1:3000/trpc", .{});
     try zrpc.adapters.http.Server(AppRouter).serve(init.gpa, io, &listener, .{
-        .resolve = .{ .createContext = createContext, .onError = logError },
+        .resolve = .{ .state = .{}, .onError = logError },
         .cors_origin = "*",
     });
 }

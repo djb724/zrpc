@@ -10,7 +10,7 @@
 //! response. Subscriptions are not served.
 //!
 //!     var listener = try address.listen(io, .{ .reuse_address = true });
-//!     try zrpc.adapters.rpc.Server(AppRouter).serve(gpa, io, &listener, .{ .createContext = createContext });
+//!     try zrpc.adapters.rpc.Server(AppRouter).serve(gpa, io, &listener, .{ .state = state });
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -26,9 +26,8 @@ const Failure = errors.Failure;
 
 pub fn Options(comptime AppRouter: type) type {
     return struct {
-        /// Builds the context shared by every call of one message. The request's
-        /// path holds the message's methods, comma-separated, and its body the message.
-        createContext: *const fn (request: *const Request) anyerror!AppRouter.Context,
+        /// Passed to every procedure.
+        state: AppRouter.State,
         max_batch_size: ?usize = null,
         /// Longer lines are answered with `PAYLOAD_TOO_LARGE` by `Server.serveConnection`.
         max_message_size: usize = 1 << 20,
@@ -202,18 +201,8 @@ fn plan(comptime AppRouter: type, allocator: Allocator, value: std.json.Value) !
 }
 
 fn runCalls(comptime AppRouter: type, options: Options(AppRouter), request: *const Request, calls: []Planned) !void {
-    var context: ?AppRouter.Context = null;
     for (calls) |*planned| {
         if (planned.failure != null) continue;
-        if (context == null) {
-            context = options.createContext(request) catch |err| {
-                const failure = Failure.fromError(err);
-                for (calls) |*call| {
-                    if (call.failure == null) call.failure = failure;
-                }
-                break;
-            };
-        }
         var call: Call = .{
             .allocator = request.allocator,
             .io = request.io,
@@ -222,7 +211,7 @@ fn runCalls(comptime AppRouter: type, options: Options(AppRouter), request: *con
             .kind = planned.kind,
             .raw_input = planned.params,
         };
-        AppRouter.lookup(planned.path.?).?.handle(&call, context.?) catch |err| {
+        AppRouter.lookup(planned.path.?).?.handle(&call, options.state) catch |err| {
             planned.failure = call.failureFor(err);
             continue;
         };

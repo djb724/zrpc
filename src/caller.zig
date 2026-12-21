@@ -15,7 +15,7 @@ pub fn Caller(comptime AppRouter: type) type {
         /// Holds everything calls allocate; an arena is the natural fit.
         allocator: Allocator,
         io: std.Io,
-        context: AppRouter.Context,
+        state: AppRouter.State,
         /// Why the last call failed.
         failure: ?errors.Failure = null,
 
@@ -43,7 +43,7 @@ pub fn Caller(comptime AppRouter: type) type {
                 .kind = P.kind,
                 .raw_input = if (P.Input == void) null else try json.toValue(self.allocator, input),
             };
-            P.handle(&invocation, self.context) catch |err| {
+            P.handle(&invocation, self.state) catch |err| {
                 const failure = invocation.failureFor(err);
                 self.failure = failure;
                 return failure.code.toError();

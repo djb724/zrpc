@@ -1,7 +1,7 @@
 //! Serves a router over HTTP/1.1 with `std.http.Server`.
 //!
 //!     var listener = try address.listen(io, .{ .reuse_address = true });
-//!     try zrpc.adapters.http.Server(AppRouter).serve(gpa, io, &listener, .{ .resolve = .{ .createContext = createContext } });
+//!     try zrpc.adapters.http.Server(AppRouter).serve(gpa, io, &listener, .{ .resolve = .{ .state = state } });
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

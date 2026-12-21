@@ -7,42 +7,43 @@ const Header = std.http.Header;
 
 const zrpc = @import("root.zig");
 const z = zrpc.z;
-const Call = zrpc.Call;
 
-const Context = struct { user: ?[]const u8 };
-const SignedInContext = struct { user: []const u8 };
+const State = struct {};
+const Context = zrpc.BaseContext;
+const SignedInContext = zrpc.Mount(Context, "user", []const u8);
 
-const t = zrpc.init(Context);
+const t = zrpc.init(State);
 
-fn requireUser(call: *Call, context: Context, next: anytype) anyerror!void {
-    const user = context.user orelse return call.fail(.UNAUTHORIZED, "sign in first", .{});
-    return next.run(SignedInContext{ .user = user });
+fn requireUser(state: State, context: Context, comptime next: t.Next(SignedInContext)) zrpc.Error!void {
+    const user = context.call.request.header("authorization") orelse
+        return context.call.fail(.UNAUTHORIZED, "sign in first", .{});
+    next(state, zrpc.extend(Context, context, "user", user));
 }
 
-const signed_in = t.procedure.use(requireUser);
+const signed_in = t.procedure.use(SignedInContext, requireUser);
 
 const GreetInput = z.object(.{ .name = z.string(.{ .min_length = 1 }) });
 const AddInput = z.object(.{ .a = z.int(i64, .{}), .b = z.int(i64, .{}) });
 const CountInput = z.object(.{ .to = z.int(u32, .{ .max = 10 }) });
 
-fn greet(call: *Call, context: Context, input: GreetInput.Output) ![]const u8 {
-    _ = context;
-    return std.fmt.allocPrint(call.allocator, "hello {s}", .{input.name});
+fn greet(state: State, context: Context, input: GreetInput.Output) ![]const u8 {
+    _ = state;
+    return std.fmt.allocPrint(context.call.allocator, "hello {s}", .{input.name});
 }
 
-fn add(call: *Call, context: Context, input: AddInput.Output) !i64 {
-    _ = call;
+fn add(state: State, context: Context, input: AddInput.Output) !i64 {
+    _ = state;
     _ = context;
     return input.a + input.b;
 }
 
-fn whoAmI(call: *Call, context: SignedInContext) ![]const u8 {
-    _ = call;
+fn whoAmI(state: State, context: SignedInContext) ![]const u8 {
+    _ = state;
     return context.user;
 }
 
-fn count(call: *Call, context: Context, input: CountInput.Output, emitter: *zrpc.Emitter(u32)) !void {
-    _ = call;
+fn count(state: State, context: Context, input: CountInput.Output, emitter: *zrpc.Emitter(u32)) !void {
+    _ = state;
     _ = context;
     for (1..input.to + 1) |number| try emitter.emit(@intCast(number));
 }
@@ -56,9 +57,6 @@ const AppRouter = t.router(.{
     .count = t.procedure.input(CountInput).subscription(count),
 });
 
-fn createContext(request: *const zrpc.Request) anyerror!Context {
-    return .{ .user = request.header("authorization") };
-}
 
 /// Captures what `resolve.handle` sends.
 const MemoryResponder = struct {
@@ -106,7 +104,7 @@ fn send(arena: Allocator, method: std.http.Method, path: []const u8, query: []co
         .body = body,
     };
     var responder: MemoryResponder = .{ .body = .init(arena) };
-    try zrpc.resolve.handle(AppRouter, .{ .createContext = createContext }, &request, responder.interface());
+    try zrpc.resolve.handle(AppRouter, .{ .state = .{} }, &request, responder.interface());
     return .{ .status = responder.status, .body = responder.body.written() };
 }
 
@@ -164,10 +162,59 @@ test "a subscription streams server-sent events" {
 test "a caller runs procedures in-process" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var caller: zrpc.Caller(AppRouter) = .{ .allocator = arena.allocator(), .io = testing.io, .context = .{ .user = null } };
+    var caller: zrpc.Caller(AppRouter) = .{ .allocator = arena.allocator(), .io = testing.io, .state = .{} };
     try testing.expectEqual(5, try caller.call(.@"math.add", .{ .a = 2, .b = 3 }));
     try testing.expectError(error.Unauthorized, caller.call(.whoAmI, {}));
     try testing.expectEqualStrings("sign in first", caller.failure.?.message);
+}
+
+const Trace = struct {
+    steps: [4][]const u8 = undefined,
+    len: usize = 0,
+
+    fn add(trace: *Trace, step: []const u8) void {
+        trace.steps[trace.len] = step;
+        trace.len += 1;
+    }
+};
+
+const TracedState = struct { trace: *Trace };
+const traced = zrpc.init(TracedState);
+
+fn traceAround(state: TracedState, context: Context, comptime next: traced.Next(Context)) error{}!void {
+    state.trace.add("before");
+    next(state, context);
+    state.trace.add(if (context.call.failed()) "after failure" else "after success");
+}
+
+fn skipNext(state: TracedState, context: Context, comptime next: traced.Next(Context)) error{}!void {
+    _ = state;
+    _ = context;
+    _ = next;
+}
+
+fn conflict(state: TracedState, context: Context) error{Conflict}!void {
+    _ = context;
+    state.trace.add("resolver");
+    return error.Conflict;
+}
+
+const TracedRouter = traced.router(.{
+    .traced = traced.procedure.use(Context, traceAround).mutation(conflict),
+    .skipped = traced.procedure.use(Context, skipNext).mutation(conflict),
+});
+
+test "middleware resumes after the rest of the chain and sees its failure" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var trace: Trace = .{};
+    var caller: zrpc.Caller(TracedRouter) = .{ .allocator = arena.allocator(), .io = testing.io, .state = .{ .trace = &trace } };
+
+    try testing.expectError(error.Conflict, caller.call(.traced, {}));
+    try testing.expectEqualDeep(&[_][]const u8{ "before", "resolver", "after failure" }, trace.steps[0..trace.len]);
+
+    try testing.expectError(error.InternalServerError, caller.call(.skipped, {}));
+    try testing.expectEqual(3, trace.len);
 }
 
 test "the client talks to the HTTP server" {
@@ -179,7 +226,7 @@ test "the client talks to the HTTP server" {
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     var server = try io.concurrent(zrpc.adapters.http.Server(AppRouter).serve, .{
-        testing.allocator, io, &listener, .{ .resolve = .{ .createContext = createContext } },
+        testing.allocator, io, &listener, .{ .resolve = .{ .state = .{} } },
     });
     defer server.cancel(io) catch {};
 
@@ -204,7 +251,7 @@ test "the client talks to the HTTP server" {
 /// Runs one JSON-RPC message and returns the response text.
 fn sendRpc(arena: Allocator, message: []const u8) ![]const u8 {
     var response: std.Io.Writer.Allocating = .init(arena);
-    _ = try zrpc.adapters.rpc.handleMessage(AppRouter, .{ .createContext = createContext }, arena, testing.io, message, &response.writer);
+    _ = try zrpc.adapters.rpc.handleMessage(AppRouter, .{ .state = .{} }, arena, testing.io, message, &response.writer);
     return response.written();
 }
 
@@ -248,7 +295,7 @@ test "the JSON-RPC server answers each line on one connection" {
     var listener = try address.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     var server = try io.concurrent(zrpc.adapters.rpc.Server(AppRouter).serve, .{
-        testing.allocator, io, &listener, .{ .createContext = createContext },
+        testing.allocator, io, &listener, .{ .state = .{} },
     });
     defer server.cancel(io) catch {};
 

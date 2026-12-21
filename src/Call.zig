@@ -26,14 +26,34 @@ failure: ?errors.Failure = null,
 output: ?[]const u8 = null,
 /// Where a subscription writes its events.
 events: ?*EventSink = null,
+/// The parsed input, stored before the middleware chain runs. Its type is the
+/// procedure's `Input`; only that procedure writes and reads it.
+input: ?*const anyopaque = null,
+/// The first error raised in the middleware chain, set by `raise`. The
+/// procedure returns it as its exact `Error` set.
+raised: ?anyerror = null,
+/// Set once the resolver has returned successfully.
+resolved: bool = false,
 
 /// Fails the call with `code` and a formatted message:
 ///
 ///     return call.fail(.NOT_FOUND, "no user with id {d}", .{id});
 pub fn fail(call: *Call, code: errors.Code, comptime format: []const u8, arguments: anytype) errors.Error {
     const message = std.fmt.allocPrint(call.allocator, format, arguments) catch format;
-    call.failure = .{ .code = code, .message = message };
+    // Keep the first failure, matching `raise`: it is the one the call returns.
+    if (call.failure == null) call.failure = .{ .code = code, .message = message };
     return code.toError();
+}
+
+/// Whether middleware or the resolver later in the chain has failed. Middleware
+/// checks it after `next` returns when it must react, e.g. to roll back.
+pub fn failed(call: *const Call) bool {
+    return call.raised != null;
+}
+
+/// Records an error from the middleware chain, keeping the first one.
+pub fn raise(call: *Call, err: anyerror) void {
+    if (call.raised == null) call.raised = err;
 }
 
 /// What gets sent when the call returned `err`.

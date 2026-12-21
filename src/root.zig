@@ -1,6 +1,6 @@
 //! zrpc: end-to-end typed RPC for Zig, wire-compatible with tRPC v11.
 //!
-//!     const t = zrpc.init(Context);
+//!     const t = zrpc.init(State);
 //!     const AppRouter = t.router(.{
 //!         .greet = t.procedure.input(z.object(.{ .name = z.string(.{}) })).query(greet),
 //!     });
@@ -20,16 +20,25 @@ pub const resolve = @import("resolve.zig");
 pub const adapters = @import("adapters.zig");
 pub const Client = @import("client.zig").Client;
 pub const Caller = @import("caller.zig").Caller;
+pub const BaseContext = procedure_module.BaseContext;
+pub const Mount = procedure_module.Mount;
+pub const extend = procedure_module.extend;
 
-/// The entry point for defining procedures and routers that share `Context`,
-/// like tRPC's `initTRPC.context<Context>().create()`.
-pub fn init(comptime Context: type) type {
+/// The entry point for defining procedures and routers that share `State`,
+/// like tRPC's `initTRPC.create()`. Each call's context starts as `BaseContext`.
+pub fn init(comptime State: type) type {
     return struct {
         /// The base procedure builder, with no middleware.
-        pub const procedure = procedure_module.Builder(Context, .{}, null, null);
+        pub const procedure = procedure_module.Builder(State, BaseContext, &.{}, null, null);
+
+        /// The type of middleware's `comptime next` parameter, for a middleware
+        /// that passes on `Context`.
+        pub fn Next(comptime Context: type) type {
+            return procedure_module.NextFn(State, Context);
+        }
 
         pub fn router(comptime routes: anytype) type {
-            return router_module.Router(Context, routes);
+            return router_module.Router(State, routes);
         }
 
         /// Combines routers into one with every procedure at its original path.

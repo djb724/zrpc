@@ -16,34 +16,34 @@ pub fn isRouter(comptime T: type) bool {
 }
 
 /// A router from `routes`, an anonymous struct whose fields are procedures or routers.
-pub fn Router(comptime Context: type, comptime routes: anytype) type {
-    return FromEntries(Context, flatten(Context, routes, ""));
+pub fn Router(comptime State: type, comptime routes: anytype) type {
+    return FromEntries(State, flatten(State, routes, ""));
 }
 
 /// One router holding every procedure of `routers`, at the same paths.
 pub fn merge(comptime routers: anytype) type {
     var entries: []const Entry = &.{};
-    const Context = routers[0].Context;
+    const State = routers[0].State;
     for (routers) |Child| {
         if (!isRouter(Child)) @compileError(@typeName(Child) ++ " is not a router");
-        if (Child.Context != Context) @compileError("merged routers must share a context type");
+        if (Child.State != State) @compileError("merged routers must share a state type");
         entries = entries ++ Child.entries;
     }
-    return FromEntries(Context, entries);
+    return FromEntries(State, entries);
 }
 
-fn flatten(comptime Context: type, comptime routes: anytype, comptime prefix: []const u8) []const Entry {
+fn flatten(comptime State: type, comptime routes: anytype, comptime prefix: []const u8) []const Entry {
     var entries: []const Entry = &.{};
     for (@typeInfo(@TypeOf(routes)).@"struct".field_names) |name| {
         const Child = @field(routes, name);
         const path = prefix ++ name;
         if (isRouter(Child)) {
-            if (Child.Context != Context) @compileError("router at \"" ++ path ++ "\" has a different context type");
+            if (Child.State != State) @compileError("router at \"" ++ path ++ "\" has a different state type");
             for (Child.entries) |entry| {
                 entries = entries ++ [_]Entry{.{ .path = path ++ "." ++ entry.path, .Procedure = entry.Procedure }};
             }
         } else if (procedure.isProcedure(Child)) {
-            if (Child.Context != Context) @compileError("procedure at \"" ++ path ++ "\" has a different context type");
+            if (Child.State != State) @compileError("procedure at \"" ++ path ++ "\" has a different state type");
             entries = entries ++ [_]Entry{.{ .path = path, .Procedure = Child }};
         } else {
             @compileError("\"" ++ path ++ "\" is neither a procedure nor a router");
@@ -52,7 +52,7 @@ fn flatten(comptime Context: type, comptime routes: anytype, comptime prefix: []
     return entries;
 }
 
-fn FromEntries(comptime RouterContext: type, comptime router_entries: []const Entry) type {
+fn FromEntries(comptime RouterState: type, comptime router_entries: []const Entry) type {
     @setEvalBranchQuota(10_000 + router_entries.len * 1_000);
     for (router_entries, 0..) |entry, index| {
         for (router_entries[0..index]) |earlier| {
@@ -62,7 +62,7 @@ fn FromEntries(comptime RouterContext: type, comptime router_entries: []const En
 
     return struct {
         pub const zrpc_router = {};
-        pub const Context = RouterContext;
+        pub const State = RouterState;
         pub const entries = router_entries;
 
         /// Every procedure path, for typed clients: `.@"users.list"`.
@@ -79,13 +79,13 @@ fn FromEntries(comptime RouterContext: type, comptime router_entries: []const En
 
         pub const Handler = struct {
             kind: Call.Kind,
-            handle: *const fn (call: *Call, context: RouterContext) anyerror!void,
+            handle: *const fn (call: *Call, state: RouterState) anyerror!void,
         };
 
         const handlers = handlers: {
             var pairs: [router_entries.len]struct { []const u8, Handler } = undefined;
             for (router_entries, &pairs) |entry, *pair| {
-                pair.* = .{ entry.path, .{ .kind = entry.Procedure.kind, .handle = entry.Procedure.handle } };
+                pair.* = .{ entry.path, .{ .kind = entry.Procedure.kind, .handle = erased(RouterState, entry.Procedure) } };
             }
             break :handlers std.StaticStringMap(Handler).initComptime(pairs);
         };
@@ -94,4 +94,13 @@ fn FromEntries(comptime RouterContext: type, comptime router_entries: []const En
             return handlers.get(path);
         }
     };
+}
+
+/// `P.handle` with its exact error set widened, so every procedure fits one table.
+fn erased(comptime State: type, comptime P: type) *const fn (call: *Call, state: State) anyerror!void {
+    return struct {
+        fn handle(call: *Call, state: State) anyerror!void {
+            return P.handle(call, state);
+        }
+    }.handle;
 }
